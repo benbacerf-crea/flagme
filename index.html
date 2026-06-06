@@ -1,0 +1,677 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useState, useEffect, useRef } from 'react';
+import { motion, AnimatePresence } from 'motion/react';
+import { 
+  Trophy, 
+  Lightbulb, 
+  Zap, 
+  BookOpen, 
+  RotateCcw, 
+  Play, 
+  Clock, 
+  Sparkles, 
+  HelpCircle,
+  TrendingUp,
+  Globe2,
+  Calendar
+} from 'lucide-react';
+import { Country, GameMode, GameStats, GuessHistoryItem } from './types';
+import { COUNTRIES } from './data/countries';
+import { QuizCard } from './components/QuizCard';
+import { StatsDashboard } from './components/StatsDashboard';
+import { FlagExplorer } from './components/FlagExplorer';
+import { AudioToggle } from './components/AudioToggle';
+import { Confetti } from './components/Confetti';
+import { 
+  playCorrectSound, 
+  playIncorrectSound, 
+  playTickSound, 
+  playStreakSound, 
+  playGameOverSound,
+  setMutedState,
+  getMutedState
+} from './utils/audio';
+
+function shuffleArray<T>(array: T[]): T[] {
+  const arr = [...array];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+export default function App() {
+  // Navigation & Game State
+  const [currentMode, setCurrentMode] = useState<GameMode | 'setup' | 'results'>('setup');
+  const [isMuted, setIsMuted] = useState(false);
+  
+  // Game Play states
+  const [selectedCountry, setSelectedCountry] = useState<Country | null>(null);
+  const [options, setOptions] = useState<Country[]>([]);
+  const [isAnswered, setIsAnswered] = useState(false);
+  const [selectedAnswer, setSelectedAnswer] = useState<Country | null>(null);
+  const [eliminatedOptions, setEliminatedOptions] = useState<string[]>([]);
+  const [hintUsed, setHintUsed] = useState(false);
+  const [showConfetti, setShowConfetti] = useState(false);
+
+  // Stats
+  const [stats, setStats] = useState<GameStats>({
+    score: 0,
+    streak: 0,
+    maxStreak: 0,
+    correctAnswers: 0,
+    totalAnswers: 0,
+    skipped: 0,
+    timeRemaining: 60,
+  });
+
+  // Power-up Inventory
+  const [lifelines, setLifelines] = useState({
+    use5050: 3,
+    useHint: 3,
+    useSkip: 3,
+  });
+
+  // Historical items for current session log
+  const [history, setHistory] = useState<GuessHistoryItem[]>([]);
+  
+  // LocalStorage highscore variables
+  const [highScoreClassic, setHighScoreClassic] = useState(0);
+  const [highScoreTimeAttack, setHighScoreTimeAttack] = useState(0);
+
+  // Time Attack countdown timer ref
+  const timerRef = useRef<NodeJS.Timeout | null>(null);
+
+  // Load High Scores from Local Storage
+  useEffect(() => {
+    const savedClassicMax = localStorage.getItem('fun_flags_max_streak_classic');
+    const savedTimeAttackMax = localStorage.getItem('fun_flags_max_score_timeattack');
+    const savedMuteSetting = localStorage.getItem('fun_flags_muted');
+
+    if (savedClassicMax) setHighScoreClassic(parseInt(savedClassicMax, 10));
+    if (savedTimeAttackMax) setHighScoreTimeAttack(parseInt(savedTimeAttackMax, 10));
+    if (savedMuteSetting === 'true') {
+      setIsMuted(true);
+      setMutedState(true);
+    }
+  }, []);
+
+  // Sync mute state to audio utility
+  const handleToggleMute = () => {
+    const nextMuted = !isMuted;
+    setIsMuted(nextMuted);
+    setMutedState(nextMuted);
+    localStorage.setItem('fun_flags_muted', String(nextMuted));
+  };
+
+  // Setup options for the given target country
+  const generateQuizOptions = (target: Country) => {
+    // 1. Get other random countries
+    const others = COUNTRIES.filter((c) => c.code !== target.code);
+    
+    // 2. Select matching region distractors if possible to make guess educational
+    const sameRegionOthers = others.filter((c) => c.continent === target.continent);
+    let selectedDistractors: Country[] = [];
+
+    if (sameRegionOthers.length >= 3) {
+      // Pick 3 from the same region
+      const shuffledRegion = shuffleArray(sameRegionOthers);
+      selectedDistractors = shuffledRegion.slice(0, 3);
+    } else {
+      // Pick whatever is available
+      const mixedRegion = shuffleArray(others);
+      selectedDistractors = mixedRegion.slice(0, 3);
+    }
+
+    // Combine and shuffle
+    const combined = [target, ...selectedDistractors];
+    setOptions(shuffleArray(combined));
+    setEliminatedOptions([]);
+    setHintUsed(false);
+    setIsAnswered(false);
+    setSelectedAnswer(null);
+  };
+
+  // Launch a new quiz flag
+  const selectNextFlag = () => {
+    setShowConfetti(false);
+    
+    // Choose a random country
+    const randomIndex = Math.floor(Math.random() * COUNTRIES.length);
+    const nextCountry = COUNTRIES[randomIndex];
+
+    setSelectedCountry(nextCountry);
+    generateQuizOptions(nextCountry);
+  };
+
+  // Initialize Game Loops
+  const startGame = (mode: GameMode) => {
+    // Reset stats & lifelines
+    setStats({
+      score: 0,
+      streak: 0,
+      maxStreak: 0,
+      correctAnswers: 0,
+      totalAnswers: 0,
+      skipped: 0,
+      timeRemaining: mode === 'timeAttack' ? 60 : undefined,
+    });
+
+    setLifelines({
+      use5050: mode === 'timeAttack' ? 15 : 3, // more in speed run
+      useHint: mode === 'timeAttack' ? 15 : 3,
+      useSkip: mode === 'timeAttack' ? 3 : 3,
+    });
+
+    setHistory([]);
+    setCurrentMode(mode);
+
+    if (mode === 'explore') {
+      return;
+    }
+
+    // Select first flag
+    const randomIndex = Math.floor(Math.random() * COUNTRIES.length);
+    const targetCountry = COUNTRIES[randomIndex];
+    setSelectedCountry(targetCountry);
+    generateQuizOptions(targetCountry);
+
+    // Setup timer if in Time Attack
+    if (mode === 'timeAttack') {
+      if (timerRef.current) clearInterval(timerRef.current);
+      timerRef.current = setInterval(() => {
+        setStats((prev) => {
+          if (!prev.timeRemaining || prev.timeRemaining <= 1) {
+            // End Game!
+            handleGameOver(prev.score);
+            return {
+              ...prev,
+              timeRemaining: 0,
+            };
+          }
+          
+          const nextTime = prev.timeRemaining - 1;
+          if (nextTime <= 10) {
+            playTickSound(); // sound ticker in last 10 seconds
+          }
+          return {
+            ...prev,
+            timeRemaining: nextTime,
+          };
+        });
+      }, 1000);
+    }
+  };
+
+  // Cleanup timers on unmount
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearInterval(timerRef.current);
+    };
+  }, []);
+
+  // Handle Game Over
+  const handleGameOver = (finalScore: number) => {
+    if (timerRef.current) clearInterval(timerRef.current);
+    playGameOverSound();
+    setCurrentMode('results');
+
+    // Update Time Attack High Score
+    if (finalScore > highScoreTimeAttack) {
+      setHighScoreTimeAttack(finalScore);
+      localStorage.setItem('fun_flags_max_score_timeattack', String(finalScore));
+    }
+  };
+
+  // Process selected answer
+  const handleAnswerSubmit = (guessed: Country) => {
+    if (!selectedCountry || isAnswered) return;
+
+    const isCorrect = guessed.code === selectedCountry.code;
+    setIsAnswered(true);
+    setSelectedAnswer(guessed);
+
+    // Calculate score value based on flag difficulty + current streak + speed bonus
+    let pointsGained = 0;
+    let nextStreak = stats.streak;
+
+    if (isCorrect) {
+      playCorrectSound();
+      nextStreak = stats.streak + 1;
+      
+      let basePoints = 100;
+      if (selectedCountry.difficulty === 'medium') basePoints = 150;
+      if (selectedCountry.difficulty === 'hard') basePoints = 250;
+
+      // Streak factor multiplier
+      const streakBonus = Math.floor(stats.streak * 15);
+      pointsGained = basePoints + streakBonus;
+
+      // Trigger custom level up fanfares at intervals
+      if (nextStreak > 0 && nextStreak % 5 === 0) {
+        playStreakSound();
+        setShowConfetti(true);
+      }
+
+      // Time Attack addition
+      if (currentMode === 'timeAttack') {
+        setStats((prev) => ({
+          ...prev,
+          timeRemaining: prev.timeRemaining ? Math.min(prev.timeRemaining + 3, 90) : 60,
+        }));
+      }
+    } else {
+      playIncorrectSound();
+      nextStreak = 0;
+
+      // Time Attack deduction
+      if (currentMode === 'timeAttack') {
+        setStats((prev) => ({
+          ...prev,
+          timeRemaining: prev.timeRemaining ? Math.max(prev.timeRemaining - 5, 0) : 0,
+        }));
+      }
+    }
+
+    const nextMaxStreak = Math.max(stats.maxStreak, nextStreak);
+
+    // Update Stats
+    setStats((prev) => ({
+      ...prev,
+      score: prev.score + pointsGained,
+      streak: nextStreak,
+      maxStreak: nextMaxStreak,
+      correctAnswers: prev.correctAnswers + (isCorrect ? 1 : 0),
+      totalAnswers: prev.totalAnswers + 1,
+    }));
+
+    // Save Classic Streak Highscore
+    if (currentMode === 'classic' && nextMaxStreak > highScoreClassic) {
+      setHighScoreClassic(nextMaxStreak);
+      localStorage.setItem('fun_flags_max_streak_classic', String(nextMaxStreak));
+    }
+
+    // Log History of this round
+    const logItem: GuessHistoryItem = {
+      id: Math.random().toString(36).substring(2, 9),
+      country: selectedCountry,
+      guessedName: guessed.name,
+      isCorrect,
+      timePlayed: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+    };
+    setHistory((prev) => [...prev, logItem]);
+  };
+
+  // Use 50:50 Lifeline
+  const handleUse5050 = () => {
+    if (isAnswered || !selectedCountry || lifelines.use5050 <= 0 || eliminatedOptions.length > 0) return;
+
+    const incorrectOptions = options.filter((c) => c.code !== selectedCountry.code);
+    const shuffledIncorrect = shuffleArray<Country>(incorrectOptions);
+    
+    // Choose two incorrect ones to dim
+    const chosenToEliminate = [shuffledIncorrect[0].name, shuffledIncorrect[1].name];
+    
+    setEliminatedOptions(chosenToEliminate);
+    setLifelines((prev) => ({
+      ...prev,
+      use5050: prev.use5050 - 1,
+    }));
+  };
+
+  // Use Hint Lifeline
+  const handleUseHint = () => {
+    if (isAnswered || lifelines.useHint <= 0 || hintUsed) return;
+
+    setHintUsed(true);
+    setLifelines((prev) => ({
+      ...prev,
+      useHint: prev.useHint - 1,
+    }));
+  };
+
+  // Use Skip Lifeline
+  const handleUseSkip = () => {
+    if (isAnswered || lifelines.useSkip <= 0) return;
+
+    setLifelines((prev) => ({
+      ...prev,
+      useSkip: prev.useSkip - 1,
+    }));
+
+    setStats((prev) => ({
+      ...prev,
+      streak: 0, // resets streak but doesn't deduct points
+      skipped: prev.skipped + 1,
+    }));
+
+    // In Time Attack skip also reduces time slightly
+    if (currentMode === 'timeAttack') {
+      setStats((prev) => ({
+        ...prev,
+        timeRemaining: prev.timeRemaining ? Math.max(prev.timeRemaining - 2, 0) : 0,
+      }));
+    }
+
+    selectNextFlag();
+  };
+
+  // Switch to results or complete game session
+  const exitGameSession = () => {
+    if (timerRef.current) clearInterval(timerRef.current);
+    setCurrentMode('results');
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col justify-between selection:bg-amber-100">
+      {/* Decorative Blur Backgrounds */}
+      <div className="fixed top-0 left-1/4 w-96 h-96 bg-amber-200/10 rounded-full filter blur-3xl pointer-events-none -z-10" />
+      <div className="fixed bottom-0 right-1/4 w-96 h-96 bg-indigo-200/10 rounded-full filter blur-3xl pointer-events-none -z-10" />
+
+      {/* Confetti drop when high streaks are met */}
+      {showConfetti && <Confetti />}
+
+      {/* Global Navigation Header */}
+      <header className="sticky top-0 bg-white border-b-2 border-slate-950 z-40 shadow-[0_2px_0px_rgba(15,23,42,0.05)] transition-all">
+        <div className="max-w-4xl mx-auto px-4 py-4 flex items-center justify-between">
+          <div 
+            id="brand-logo" 
+            onClick={() => {
+              if (timerRef.current) clearInterval(timerRef.current);
+              setCurrentMode('setup');
+            }}
+            className="flex items-center gap-2.5 cursor-pointer hover:opacity-90 select-none group"
+          >
+            <div className="w-10 h-10 bg-amber-300 text-slate-955 border-2 border-slate-950 font-black rounded-xl flex items-center justify-center shadow-[2px_2px_0px_#000000] group-hover:rotate-6 transition-transform">
+              🏳️
+            </div>
+            <div>
+              <h1 className="text-base font-black tracking-tight text-slate-950">Fun with Flags</h1>
+              <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest leading-none mt-1">World Quiz</p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            {/* Audio volume controller */}
+            <AudioToggle isMuted={isMuted} onToggle={handleToggleMute} />
+
+            {/* Menu options only active when in game */}
+            {(currentMode === 'classic' || currentMode === 'timeAttack') && (
+              <button
+                id="quit-session-btn"
+                onClick={exitGameSession}
+                className="px-3.5 py-2.5 rounded-xl border-2 border-slate-950 bg-rose-250 hover:bg-rose-300 text-slate-955 font-black text-xs transition-all cursor-pointer shadow-[2px_2px_0px_#000000] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none font-display"
+              >
+                Quit Game
+              </button>
+            )}
+
+            {currentMode === 'explore' && (
+              <button
+                id="quit-explore-btn"
+                onClick={() => setCurrentMode('setup')}
+                className="px-3.5 py-2.5 rounded-xl border-2 border-slate-950 bg-slate-100 hover:bg-slate-200 text-slate-950 font-black text-xs transition-all cursor-pointer shadow-[2px_2px_0px_#000000] active:translate-x-[1px] active:translate-y-[1px] active:shadow-none font-display"
+              >
+                Home View
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content Sections */}
+      <main className="max-w-4xl w-full mx-auto px-4 py-8 flex-1 flex flex-col justify-center">
+        <AnimatePresence mode="wait">
+          {/* 1. SETUP GAME SELECTION */}
+          {currentMode === 'setup' && (
+            <motion.div
+              key="setup-screen"
+              initial={{ opacity: 0, y: 15 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -15 }}
+              className="space-y-8"
+            >
+              {/* Grand Welcome Display */}
+              <div className="text-center space-y-3.5">
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 bg-amber-100 border-2 border-slate-950 rounded-full text-[10px] font-black uppercase tracking-widest text-slate-955 shadow-[1.5px_1.5px_0px_#000000]">
+                  <Sparkles className="w-3.5 h-3.5 text-amber-500 fill-amber-500 animate-spin" />
+                  Ultimate Geography Quiz
+                </span>
+                <h2 className="text-4xl md:text-5xl font-black tracking-tight text-slate-950 max-w-xl mx-auto leading-tight md:leading-none font-display">
+                  Test Your Knowledge of World Flags!
+                </h2>
+                <p className="text-sm font-semibold text-slate-500 max-w-md mx-auto">
+                  Guess flags from across the globe, discover historical symbolism, use power-up lifelines, and learn capital cities at your own pace.
+                </p>
+              </div>
+
+              {/* Modes Selection Grid */}
+              <div id="game-modes-grid" className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                {/* Mode 1: Classic Streak */}
+                <div 
+                  id="mode-classic-card"
+                  onClick={() => startGame('classic')}
+                  className="bg-white rounded-3xl border-2 border-slate-900 p-6 shadow-[5px_5px_0px_#0f172a] hover:shadow-[7px_7px_0px_#000000] hover:-translate-y-0.5 transition-all duration-200 cursor-pointer flex flex-col justify-between group"
+                >
+                  <div className="space-y-4">
+                    <div className="w-12 h-12 rounded-2xl bg-amber-300 border-2 border-slate-950 text-slate-955 flex items-center justify-center shadow-[2px_2px_0px_#000000]">
+                      <Trophy className="w-6 h-6" />
+                    </div>
+                    <div>
+                      <h3 className="font-extrabold text-lg text-slate-955 group-hover:text-amber-500 transition-colors">Classic Streak</h3>
+                      <p className="text-xs text-slate-500 mt-1 lines-clamp-3">
+                        Build your ultimate geography streak! Guess flags sequentially. Includes 50:50 and Hint power-ups. One wrong answer ends the streak.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="mt-6 pt-4 border-t-2 border-slate-950/10 flex items-center justify-between text-xs text-slate-500 font-extrabold">
+                    <span className="flex items-center gap-1">
+                      <TrendingUp className="w-3.5 h-3.5 text-slate-800" /> High Streak:
+                    </span>
+                    <span className="font-black text-slate-955 bg-amber-100 border border-slate-950 px-2 py-0.5 rounded-md shadow-[1px_1px_0px_#000000]">{highScoreClassic} max</span>
+                  </div>
+                </div>
+
+                {/* Mode 2: Time Attack */}
+                <div 
+                  id="mode-timeattack-card"
+                  onClick={() => startGame('timeAttack')}
+                  className="bg-white rounded-3xl border-2 border-slate-900 p-6 shadow-[5px_5px_0px_#0f172a] hover:shadow-[7px_7px_0px_#000000] hover:-translate-y-0.5 transition-all duration-200 cursor-pointer flex flex-col justify-between group"
+                >
+                  <div className="space-y-4">
+                    <div className="w-12 h-12 rounded-2xl bg-indigo-300 border-2 border-slate-955 text-slate-955 flex items-center justify-center shadow-[2px_2px_0px_#000000]">
+                      <Clock className="w-6 h-6 shrink-0" />
+                    </div>
+                    <div>
+                      <h3 className="font-extrabold text-lg text-slate-955 group-hover:text-indigo-500 transition-colors">Time Attack</h3>
+                      <p className="text-xs text-slate-500 mt-1 lines-clamp-3">
+                        Guess as many country flags as you can in 60s! Correct adds +3s. Wrong deducts -5s. High pressure speed geography!
+                      </p>
+                    </div>
+                  </div>
+                  <div className="mt-6 pt-4 border-t-2 border-slate-955/10 flex items-center justify-between text-xs text-slate-500 font-extrabold">
+                    <span className="flex items-center gap-1">
+                      <Zap className="w-3.5 h-3.5 text-slate-850" /> Direct Score:
+                    </span>
+                    <span className="font-black text-slate-955 bg-indigo-100 border border-slate-950 px-2 py-0.5 rounded-md shadow-[1px_1px_0px_#000000]">{highScoreTimeAttack} pts</span>
+                  </div>
+                </div>
+
+                {/* Mode 3: Flag Encyclopedia */}
+                <div 
+                  id="mode-explore-card"
+                  onClick={() => setCurrentMode('explore')}
+                  className="bg-white rounded-3xl border-2 border-slate-900 p-6 shadow-[5px_5px_0px_#0f172a] hover:shadow-[7px_7px_0px_#000000] hover:-translate-y-0.5 transition-all duration-200 cursor-pointer flex flex-col justify-between group"
+                >
+                  <div className="space-y-4">
+                    <div className="w-12 h-12 rounded-2xl bg-emerald-300 border-2 border-slate-955 text-slate-955 flex items-center justify-center shadow-[2px_2px_0px_#000000]">
+                      <BookOpen className="w-6 h-6" />
+                    </div>
+                    <div>
+                      <h3 className="font-extrabold text-lg text-slate-955 group-hover:text-emerald-500 transition-colors">Flag Encyclopedia</h3>
+                      <p className="text-xs text-slate-500 mt-1 lines-clamp-3">
+                        Relaxed world map details. Browse flags, capitals, difficulty states, read underlying symbolism, and hear speech pronunciations.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="mt-6 pt-4 border-t-2 border-slate-950/10 flex items-center justify-between text-xs text-slate-500 font-extrabold">
+                    <span className="flex items-center gap-1">
+                      <Globe2 className="w-3.5 h-3.5 text-slate-850" /> Total Flags:
+                    </span>
+                    <span className="font-black text-slate-955 bg-emerald-100 border border-slate-950 px-2 py-0.5 rounded-md shadow-[1px_1px_0px_#000000]">{COUNTRIES.length} nations</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Useful quick facts panel */}
+              <div className="bg-white border-2 border-slate-900 rounded-3xl p-5 shadow-[4px_4px_0px_#000000]">
+                <h4 className="text-xs font-black tracking-widest uppercase text-slate-955 mb-3 flex items-center gap-1.5 justify-center font-display">
+                  <HelpCircle className="w-3.5 h-3.5 text-amber-500" />
+                  Quick Tips & Rules
+                </h4>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs leading-relaxed text-slate-600 font-semibold">
+                  <p>
+                    🧠 <span className="font-extrabold text-slate-900">Educational Lifelines:</span> Use 50:50, reveals, and skips to keep playing. Skips reset streaks but preserve your accumulated point scores.
+                  </p>
+                  <p>
+                    🌎 <span className="font-extrabold text-slate-900">Regional Distractors:</span> Guess choices feature countries from similar regions for realistic geography testing.
+                  </p>
+                </div>
+              </div>
+            </motion.div>
+          )}
+
+          {/* 2. GAME IN PROGRESS (CLASSIC OR TIME ATTACK) */}
+          {(currentMode === 'classic' || currentMode === 'timeAttack') && selectedCountry && (
+            <motion.div
+              key="gameplay-screen"
+              initial={{ opacity: 0, y: 15 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -15 }}
+              className="space-y-4"
+            >
+              {/* Scoreboard bar */}
+              <div 
+                id="scoreboard-bar"
+                className="bg-white rounded-3xl border-2 border-slate-900 p-4 shadow-[4px_4px_0px_#0f172a] flex items-center justify-between gap-4 flex-wrap"
+              >
+                {/* Left indicators: Streak & score */}
+                <div className="flex items-center gap-4">
+                  <div>
+                    <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest block leading-none">Accumulated Score</span>
+                    <span className="text-xl font-black text-slate-950 mt-1.5 block leading-none">{stats.score.toLocaleString()}</span>
+                  </div>
+                  <div className="w-0.5 h-8 bg-slate-950/20" />
+                  <div>
+                    <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest block leading-none">Current Streak</span>
+                    <span className="text-xl font-black text-amber-550 mt-1.5 flex items-center gap-1 leading-none">
+                      🔥 {stats.streak}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Right indicators: Countdown Timer for Speed Mode, or Level for classic */}
+                {currentMode === 'timeAttack' ? (
+                  <div className="flex items-center gap-3 bg-rose-200 border-2 border-slate-900 px-4 py-2 rounded-2xl text-slate-955 shadow-[2.5px_2.5px_0px_#000000]">
+                    <Clock className={`w-5 h-5 shrink-0 ${stats.timeRemaining && stats.timeRemaining <= 10 ? 'animate-ping' : ''}`} />
+                    <div className="text-right">
+                      <span className="text-[9px] font-black uppercase tracking-widest block leading-none">Timer</span>
+                      <span className="text-base font-black leading-none block mt-1">{stats.timeRemaining}s</span>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-3 bg-amber-100 border-2 border-slate-900 px-4 py-2 rounded-2xl text-slate-950 shadow-[2.5px_2.5px_0px_#000000]">
+                    <Trophy className="w-4 h-4 text-slate-955 shrink-0" />
+                    <div className="text-right">
+                      <span className="text-[9px] font-black uppercase tracking-widest block leading-none">Max Streak</span>
+                      <span className="text-base font-black text-slate-950 leading-none block mt-1">{stats.maxStreak}</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Central Card with Flags & Choices */}
+              <QuizCard
+                country={selectedCountry}
+                options={options}
+                isAnswered={isAnswered}
+                selectedAnswer={selectedAnswer}
+                onAnswer={handleAnswerSubmit}
+                onNext={selectNextFlag}
+                lifelines={{
+                  use5050: lifelines.use5050,
+                  useHint: lifelines.useHint,
+                  useSkip: lifelines.useSkip,
+                }}
+                onUse5050={handleUse5050}
+                onUseHint={handleUseHint}
+                onUseSkip={handleUseSkip}
+                hintUsed={hintUsed}
+                eliminatedOptions={eliminatedOptions}
+              />
+            </motion.div>
+          )}
+
+          {/* 3. ENCYCLOPEDIA FLAG EXPLORER */}
+          {currentMode === 'explore' && (
+            <motion.div
+              key="explore-screen"
+              initial={{ opacity: 0, scale: 0.98 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.98 }}
+            >
+              <FlagExplorer onPlayMode={() => setCurrentMode('setup')} />
+            </motion.div>
+          )}
+
+          {/* 4. RESULTS DASHBOARD */}
+          {currentMode === 'results' && (
+            <motion.div
+              key="results-screen"
+              initial={{ opacity: 0, y: 15 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -15 }}
+            >
+              <StatsDashboard
+                stats={stats}
+                history={history}
+                onRestart={() => startGame(currentMode === 'results' && stats.timeRemaining === 0 ? 'timeAttack' : 'classic')}
+                onExplore={() => setCurrentMode('explore')}
+              />
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </main>
+
+      {/* Modern, Clean & Humble Footer */}
+      <footer className="bg-white border-t-2 border-slate-950 py-6 text-center text-xs text-slate-500 font-semibold">
+        <div className="max-w-4xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-4 font-display">
+          <p>&copy; {new Date().getFullYear()} Fun with Flags Quiz. Learn geography with ease.</p>
+          <div className="flex items-center gap-4 text-[11px] font-black text-slate-500">
+            <button 
+              onClick={() => {
+                if (timerRef.current) clearInterval(timerRef.current);
+                setCurrentMode('setup');
+              }}
+              className="hover:text-slate-900 cursor-pointer font-black"
+            >
+              Configure Mode
+            </button>
+            <span>&bull;</span>
+            <button 
+              onClick={() => setCurrentMode('explore')}
+              className="hover:text-slate-900 cursor-pointer font-black"
+            >
+              Flag Encyclopedia
+            </button>
+          </div>
+        </div>
+      </footer>
+    </div>
+  );
+}
